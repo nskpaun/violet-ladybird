@@ -1,0 +1,13 @@
+[package]
+name = "violet-ladybird"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+violet = { path = "/violetos/apps/lib/violet" }
+
+[profile.release]
+opt-level = 3
+strip = false
+panic = "abort"
