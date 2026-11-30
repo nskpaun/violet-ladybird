@@ -59,6 +59,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 RES = "share/Lagom"  # the resource root inside the bundle
+DLOPENED_LIBS = ["libavcodec-ladybird.so.63", "libswresample-ladybird.so.7", "libavutil-ladybird.so.61"]
 
 LOADER = "/lib/ld-musl-aarch64.so.1"
 # musl's dynamic loader is its libc and answers for these itself
@@ -325,7 +326,9 @@ def assemble(args, out_root: Path) -> list[str]:
     # The DT_NEEDED closure, from the executables and the shim.
     dirs = [out_root / "lib"] + [Path(d) for d in args.lib_dir] + default_lib_dirs(stage)
     queue = [p for p in out_root.rglob("*") if p.is_file() and is_elf(p)]
-    for extra in args.extra_lib:
+    # Loaded with dlopen(), so no DT_NEEDED names them: LibMediaCodecs loads the bundled FFmpeg by SONAME
+    # (FFmpegFunctions.cpp, LADYBIRD_BUNDLED_LIBAVCODEC), and WebContent aborts at startup without it.
+    for extra in DLOPENED_LIBS + args.extra_lib:
         src = find_lib(extra, dirs[1:]) if "/" not in extra else Path(extra).resolve()
         if not src or not src.is_file():
             raise PackError(f"--extra-lib {extra}: not found in {', '.join(map(str, dirs[1:]))}")
@@ -398,6 +401,13 @@ def fix_runpaths(out_root: Path, name: str) -> list[str]:
             continue  # static: nothing to find
         want = wanted_runpath(rel, name)
         if e.runpath() == want:
+            continue
+        # Each rewrite can make patchelf move sections into a new segment and grow the file (it once doubled
+        # libicudata and broke ICU). A library that loads nothing needs no search path, and in lib/
+        # $ORIGIN/../lib (what build-ladybird.sh stages) is the same directory as $ORIGIN.
+        if not e.needed():
+            continue
+        if rel.split("/")[0] == "lib" and e.runpath() == "$ORIGIN/../lib":
             continue
         if not patchelf:
             raise PackError(f"{rel}: RUNPATH {e.runpath()!r} should be {want!r} and patchelf is not installed "
@@ -497,7 +507,8 @@ def check_root(out_root: Path, entry: str, name: str, limits: Limits, loader: Pa
                     errors.append(f"{rel}: needs {n}, which is not in lib/")
             rp = e.runpath()
             want = wanted_runpath(rel, name)
-            if rp != want:
+            ok = rp == want or (top == "lib" and rp == "$ORIGIN/../lib") or (not e.needed() and rp is None)
+            if not ok:
                 errors.append(f"{rel}: RUNPATH {rp!r}, want {want!r}")
             if top == "lib":
                 so = e.soname()
