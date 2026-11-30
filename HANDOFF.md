@@ -77,6 +77,15 @@ with their bytes; 64 loopback pipes per app; helpers reaped with their browser.
    - Pages lay out a little wider than the 360 px viewport.
    - The phone hangs on `moto-package reboot` / reboot-bootloader at times;
      hold Power (or Volume Down + Power for fastboot).
+   Speed (December 2026 runtime work, VioletOS PR 81): pages of bundle files
+   come in off the runtime's loop and stay cached after Ladybird exits;
+   apps read the clock through a vDSO; helpers start through musl's loader
+   (`ld-musl --argv0`), so no exec copies a whole executable; the runtime is
+   built at opt-level s. The bundle is chunked (a SHA-256 per 64 KiB, checked
+   as read), so Ladybird opens right after a restart. Measured: cold start
+   to the network process ~19.5 s (I/O bound: one 64 KiB read in flight at
+   a time; read-ahead is the next step), relaunch ~2 s, the runtime's
+   slowest pass while loading CNN ~0.2 s (was 3.4 s).
 2. Bundle a CJK font (Noto Sans CJK); fix the chrome's two icon glyphs.
 3. Drop ANGLE/libGLES (~10 MiB) and unused helpers from the bundle.
 4. Speed up the background bundle check (~1-2 MB/s now) or verify per file on
