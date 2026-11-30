@@ -187,7 +187,11 @@ if want stage; then
         if [ -n "$interp" ] && [ "$interp" != "$INTERP" ]; then
             patchelf --set-interpreter "$INTERP" "$scratch/elf"
         fi
-        if [ "$(patchelf --print-rpath "$scratch/elf")" != '$ORIGIN/../lib' ]; then
+        # Only an ELF that loads libraries needs a search path. patchelf grows a file it adds .dynstr space to
+        # by moving sections into a new segment: on libicudata (no DT_NEEDED, 27 MB of .rodata) that doubled the
+        # file and broke ICU's common data (U_INVALID_FORMAT_ERROR), so every lang= attribute crashed WebContent.
+        if readelf -dW "$scratch/elf" 2>/dev/null | grep -q '(NEEDED)' &&
+            [ "$(patchelf --print-rpath "$scratch/elf")" != '$ORIGIN/../lib' ]; then
             patchelf --set-rpath '$ORIGIN/../lib' "$scratch/elf"
         fi
         cmp -s "$scratch/elf" "$f" || cat "$scratch/elf" > "$f"

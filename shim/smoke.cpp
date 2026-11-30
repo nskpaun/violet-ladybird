@@ -10,6 +10,12 @@
 //     --timeout SEC    give up after this long (default 60)
 //     --settle MS      after the load finished, wait this long without a new frame before writing (default 1000)
 //     --gpu            allow GPU painting (default: CPU only)
+//     --action A       after the page settled, run A; repeatable, run in order. A is one of
+//                        shot:PATH       write the current frame to PATH
+//                        scroll:DY       scroll the middle of the view by DY physical pixels, wait for a new frame
+//                        click:X,Y       tap at (X, Y) physical pixels; if the URL changes, wait for that load to paint
+//                        wait:MS         pump the event loop for MS milliseconds
+//                      Exit status 3: an action saw no effect (no new frame after a scroll, no navigation after a click).
 //
 // Exit status: 0 = wrote a frame painted after the load finished; 2 = timed out, wrote the last frame it had;
 // 1 = no frame at all, or an error. Uses only the C ABI, so it also checks what chrome/src/ffi.rs relies on.
@@ -38,6 +44,7 @@ struct State {
     double last_paint_at { 0 };
     std::string url;
     std::string title;
+    unsigned loads_finished { 0 };
 };
 
 double now_seconds()
@@ -86,6 +93,7 @@ void on_load_start(void*, char const* text, size_t length)
 void on_load_finish(void* user_data, char const* text, size_t length)
 {
     state_of(user_data).load_finished = true;
+    ++state_of(user_data).loads_finished;
     fprintf(stderr, "smoke: load finish %.*s\n", static_cast<int>(length), text);
 }
 
@@ -156,7 +164,7 @@ bool is_directory(std::string const& path)
 
 int usage()
 {
-    fprintf(stderr, "usage: violet-webview-smoke [--prefix DIR] [--resources DIR] [--libexec DIR] [--data-dir DIR] [--size WxH] [--dpr R] [--timeout S] [--settle MS] [--gpu] URL OUT.ppm\n");
+    fprintf(stderr, "usage: violet-webview-smoke [--prefix DIR] [--resources DIR] [--libexec DIR] [--data-dir DIR] [--size WxH] [--dpr R] [--timeout S] [--settle MS] [--gpu] [--action A]... URL OUT.ppm\n");
     return 1;
 }
 
@@ -175,6 +183,7 @@ int main(int argc, char** argv)
     double settle = 1.0;
     uint32_t flags = 0;
     std::vector<char const*> positional;
+    std::vector<std::string> actions;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -197,6 +206,8 @@ int main(int argc, char** argv)
             timeout = atof(v);
         else if (arg == "--settle" && (v = value()))
             settle = atof(v) / 1000.0;
+        else if (arg == "--action" && (v = value()))
+            actions.push_back(v);
         else if (arg == "--gpu")
             flags |= VIOLET_WEBVIEW_FLAG_ALLOW_GPU;
         else if (!arg.empty() && arg[0] == '-')
@@ -264,6 +275,64 @@ int main(int argc, char** argv)
         }
     }
 
+    // Pumps until `done` holds and no frame came for `settle` seconds, or `limit` seconds passed. Returns whether
+    // `done` held.
+    auto pump_until = [&](auto done, double limit) {
+        double begin = now_seconds();
+        while (true) {
+            violet_webview_pump(50);
+            double t = now_seconds();
+            if (done() && t - state.last_paint_at >= settle)
+                return true;
+            if (t - begin > limit)
+                return done();
+        }
+    };
+
+    int action_status = 0;
+    for (auto const& action : actions) {
+        if (timed_out || state.frame.empty())
+            break;
+        auto colon = action.find(':');
+        auto kind = action.substr(0, colon);
+        auto argument = colon == std::string::npos ? std::string {} : action.substr(colon + 1);
+        if (kind == "shot") {
+            if (write_ppm(state, argument.c_str()))
+                fprintf(stderr, "smoke: action shot: wrote %s (%zu sampled colors)\n", argument.c_str(), sampled_color_count(state));
+        } else if (kind == "scroll") {
+            int dy = atoi(argument.c_str());
+            unsigned paints_before = state.paints;
+            violet_webview_scroll(view, static_cast<int32_t>(width / 2), static_cast<int32_t>(height / 2), 0, dy);
+            bool ok = pump_until([&] { return state.paints > paints_before; }, 10);
+            fprintf(stderr, "smoke: action scroll %d: %s (%u new paints)\n", dy, ok ? "repainted" : "NO new frame", state.paints - paints_before);
+            if (!ok)
+                action_status = 3;
+        } else if (kind == "click") {
+            int x = 0, y = 0;
+            if (sscanf(argument.c_str(), "%d,%d", &x, &y) != 2)
+                return usage();
+            std::string url_before = state.url;
+            unsigned loads_before = state.loads_finished;
+            state.load_finished = false;
+            state.painted_after_load_finished = false;
+            violet_webview_mouse_move(view, x, y);
+            violet_webview_mouse_down(view, x, y);
+            violet_webview_pump(0);
+            violet_webview_mouse_up(view, x, y);
+            bool navigated = pump_until([&] { return state.url != url_before && state.loads_finished > loads_before && state.painted_after_load_finished; }, 15);
+            fprintf(stderr, "smoke: action click %d,%d: %s (url %s)\n", x, y, navigated ? "navigated" : "NO navigation", state.url.c_str());
+            if (!navigated)
+                action_status = 3;
+        } else if (kind == "wait") {
+            double end = now_seconds() + atof(argument.c_str()) / 1000.0;
+            while (now_seconds() < end)
+                violet_webview_pump(50);
+        } else {
+            fprintf(stderr, "smoke: unknown action %s\n", action.c_str());
+            return usage();
+        }
+    }
+
     int status = 0;
     if (state.frame.empty()) {
         fprintf(stderr, "smoke: no frame after %.1f s (load %s)\n", now_seconds() - started, state.load_finished ? "finished" : "did not finish");
@@ -279,6 +348,8 @@ int main(int argc, char** argv)
             status = 2;
     }
     printf("title=%s\nurl=%s\n", state.title.c_str(), state.url.c_str());
+    if (status == 0 && action_status != 0)
+        status = action_status;
 
     violet_webview_destroy(view);
     violet_webview_shutdown();
