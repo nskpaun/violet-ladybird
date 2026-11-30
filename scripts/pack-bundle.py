@@ -12,7 +12,8 @@ reads it), after this script has
        libexec/<helper>          WebContent, RequestServer, ImageDecoder, ...
        lib/<soname>              every DT_NEEDED library, closed transitively,
                                  named by its SONAME (no symlinks in a bundle)
-       res/                      Ladybird's resources (+ res/ssl/cacert.pem)
+       share/Lagom/              Ladybird's resources (+ share/Lagom/ssl/cacert.pem); every
+                                 helper derives it from its own path (<libexec>/../share/Lagom)
   2. set each ELF's RUNPATH to what musl needs to find lib/ (patchelf, only
      where it differs): bin $ORIGIN/../lib:/apps/NAME/lib, libexec
      $ORIGIN/../lib, lib $ORIGIN;
@@ -57,6 +58,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+RES = "share/Lagom"  # the resource root inside the bundle
 
 LOADER = "/lib/ld-musl-aarch64.so.1"
 # musl's dynamic loader is its libc and answers for these itself
@@ -357,17 +359,18 @@ def assemble(args, out_root: Path) -> list[str]:
         raise PackError("unresolved DT_NEEDED libraries; add their folder with --lib-dir:\n" + "\n".join(lines)
                         + "\n  searched: " + ", ".join(map(str, dirs[1:])))
 
-    # Resources: Ladybird's resource root (share/Lagom) is res/.
+    # Resources: Ladybird's resource root. WebContent and the other helpers find it from their own path
+    # (WebView::platform_init(): <prefix>/share/Lagom), so it has to be exactly there.
     res_src = args.res or next((p for p in [stage / "res", stage / "share/Lagom"] if p.is_dir()), None)
     if res_src is None or not Path(res_src).is_dir():
         raise PackError(f"no resources: neither {stage}/res nor {stage}/share/Lagom (or pass --res)")
-    shutil.copytree(res_src, out_root / "res", symlinks=False, dirs_exist_ok=True)
-    for p in (out_root / "res").rglob("*"):
+    shutil.copytree(res_src, out_root / RES, symlinks=False, dirs_exist_ok=True)
+    for p in (out_root / RES).rglob("*"):
         if p.is_file():
             os.chmod(p, 0o644)
     ca = args.ca_bundle or next((p for p in [Path("/etc/ssl/certs/ca-certificates.crt"), Path("/etc/ssl/cert.pem")] if p.is_file()), None)
     if ca:
-        copy_file(Path(ca), out_root / "res/ssl/cacert.pem", 0o644)
+        copy_file(Path(ca), out_root / RES / "ssl/cacert.pem", 0o644)
     else:
         notes.append("no CA bundle found: HTTPS certificate checks will have no roots (pass --ca-bundle)")
     return notes
@@ -387,7 +390,7 @@ def fix_runpaths(out_root: Path, name: str) -> list[str]:
     patchelf = shutil.which("patchelf")
     changed = []
     for p in sorted(out_root.rglob("*")):
-        if not (p.is_file() and is_elf(p)) or p.relative_to(out_root).parts[0] == "res":
+        if not (p.is_file() and is_elf(p)) or p.relative_to(out_root).parts[0] == "share":
             continue
         rel = p.relative_to(out_root).as_posix()
         e = Elf(p)
@@ -411,7 +414,7 @@ def strip_all(out_root: Path) -> None:
     if "strip" == Path(tool).name and platform.system() == "Darwin":
         raise PackError("the Mac's strip cannot strip ELF files; install llvm-strip or pass --no-strip")
     for p in sorted(out_root.rglob("*")):
-        if p.is_file() and is_elf(p) and p.relative_to(out_root).parts[0] != "res":
+        if p.is_file() and is_elf(p) and p.relative_to(out_root).parts[0] != "share":
             subprocess.run([tool, "--strip-unneeded", str(p)], check=True)
 
 
@@ -561,7 +564,7 @@ def main() -> int:
     ap.add_argument("--stage", type=Path, default=ROOT / "build/stage", help="Ladybird install prefix (libexec/, lib/, share/Lagom/)")
     ap.add_argument("--chrome", type=Path, default=ROOT / "build/chrome-target/aarch64-unknown-linux-musl/release/violet-ladybird")
     ap.add_argument("--shim", type=Path, default=ROOT / "build/shim/libviolet_webview.so")
-    ap.add_argument("--res", type=Path, help="resource folder for res/ (default stage/res or stage/share/Lagom)")
+    ap.add_argument("--res", type=Path, help="resource folder for share/Lagom/ (default stage/res or stage/share/Lagom)")
     ap.add_argument("--name", default=os.environ.get("VIOLET_APP_NAME", "ladybird-web"),
                     help="the bundle-push NAME it will be installed as (/apps/NAME); bin/'s RUNPATH names it")
     ap.add_argument("--title", default="Ladybird", help="the Home title printed in the push command")

@@ -300,7 +300,7 @@ fn main() {
     data_dirs(&name);
     log(&format!("violet-ladybird: bundle {} starting LibWebView", root.display()));
 
-    let res = CString::new(root.join("res").to_string_lossy().into_owned()).unwrap();
+    let res = CString::new(root.join("share/Lagom").to_string_lossy().into_owned()).unwrap();
     let libexec = CString::new(root.join("libexec").to_string_lossy().into_owned()).unwrap();
     if unsafe { ffi::violet_webview_init(res.as_ptr(), libexec.as_ptr()) } != 0 {
         log("violet-ladybird: violet_webview_init failed");
