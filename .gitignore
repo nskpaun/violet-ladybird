@@ -4,3 +4,4 @@
 /chrome/target/
 *.vbdl
 .DS_Store
+/chrome/violet-sdk

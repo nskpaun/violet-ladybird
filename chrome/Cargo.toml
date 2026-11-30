@@ -1,3 +1,14 @@
+# The Violet Ladybird mobile chrome: a VioletOS open app (AArch64 musl) that
+# draws the toolbar and on-screen keyboard with VioletOS's `violet` crate and
+# shows pages rendered by upstream Ladybird through libviolet_webview.so.
+#
+# It is its own workspace. `violet-sdk` is a symlink (gitignored) to the
+# `violet` crate of a VioletOS checkout (apps/lib/violet), which
+# scripts/build-chrome.sh makes from $VIOLETOS_DIR: the Mac path, or
+# /violetos inside the builder container. So this file names no
+# machine-specific path and builds in both places.
+[workspace]
+
 [package]
 name = "violet-ladybird"
 version = "0.1.0"
@@ -5,9 +16,11 @@ edition = "2021"
 build = "build.rs"
 
 [dependencies]
-violet = { path = "/violetos/apps/lib/violet" }
+violet = { path = "violet-sdk" }
 
 [profile.release]
 opt-level = 3
-strip = false
+strip = true
+lto = true
+codegen-units = 1
 panic = "abort"

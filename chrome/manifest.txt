@@ -1,0 +1,2 @@
+# What Violet Ladybird may use (runtime/open/policy.rs; packed into the bundle by scripts/pack-bundle.py).
+caps: net

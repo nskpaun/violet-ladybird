@@ -1,0 +1,14 @@
+diff --git a/Meta/CMake/vcpkg/overlay-ports/mimalloc/portfile.cmake b/Meta/CMake/vcpkg/overlay-ports/mimalloc/portfile.cmake
+index 192b1b1f..252f4b48 100644
+--- a/Meta/CMake/vcpkg/overlay-ports/mimalloc/portfile.cmake
++++ b/Meta/CMake/vcpkg/overlay-ports/mimalloc/portfile.cmake
+@@ -29,6 +29,9 @@ vcpkg_cmake_configure(
+         -DMI_BUILD_STATIC=${MI_BUILD_STATIC}
+         -DMI_BUILD_SHARED=${MI_BUILD_SHARED}
+         -DMI_INSTALL_TOPLEVEL=ON
++        # Violet: by default mimalloc builds AArch64 with -march=armv8.1-a (inline LSE atomics), which the Cortex-A53
++        # (ARMv8.0-A) lacks. MI_NO_OPT_ARCH takes priority over MI_OPT_ARCH.
++        -DMI_NO_OPT_ARCH=ON
+     OPTIONS_DEBUG
+         -DMI_DEBUG_FULL=ON
+     OPTIONS_RELEASE

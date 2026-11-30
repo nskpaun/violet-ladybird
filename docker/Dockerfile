@@ -2,8 +2,10 @@
 # Runs natively on Apple Silicon via Colima/Docker (linux/arm64).
 FROM alpine:edge
 
+# gcompat: vcpkg's vcpkg-tool-gn port downloads a glibc-linked prebuilt gn (used to build skia).
 RUN apk add --no-cache \
     autoconf \
+    autoconf-archive \
     automake \
     bash \
     bison \
@@ -13,25 +15,38 @@ RUN apk add --no-cache \
     clang \
     clang-extra-tools \
     cmake \
+    coreutils \
     curl \
+    diffutils \
+    file \
+    findutils \
     flex \
+    gawk \
+    gcompat \
+    gettext-dev \
     fontconfig-dev \
     git \
     gperf \
+    grep \
     libdrm-dev \
     libtool \
     linux-headers \
+    m4 \
     lld \
     llvm \
     nasm \
+    ncurses-dev \
     ninja-build \
     nodejs \
+    patch \
     patchelf \
     perl \
     pkgconf \
     python3 \
+    sed \
     py3-pip \
     tar \
+    texinfo \
     unzip \
     xz \
     zip \
