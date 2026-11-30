@@ -64,3 +64,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
 RUN ln -sf /usr/lib/ninja-build/bin/ninja /usr/local/bin/ninja
 
 WORKDIR /workspace
+
+# Fonts the bundle ships (scripts/build-ladybird.sh stage): the phone has no system fonts, and WebContent aborts
+# without a monospace and a sans-serif face. Liberation is metric-compatible with Arial/Times/Courier (and is in
+# FontPlugin's fallback lists); DejaVu adds wide Unicode coverage. Both are freely redistributable.
+RUN apk add --no-cache font-liberation font-dejavu

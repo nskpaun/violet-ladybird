@@ -200,6 +200,13 @@ if want stage; then
         mkdir -p "$STAGE/share/Lagom/ladybird/pdfjs"
         cp -R "$BUILD_DIR/vcpkg_installed/arm64-linux-dynamic/share/pdfjs/." "$STAGE/share/Lagom/ladybird/pdfjs/"
     fi
+    # The phone has no system fonts: ship Liberation (Sans/Serif/Mono, in FontPlugin's fallback lists) and DejaVu
+    # Sans for wider Unicode coverage (docker/Dockerfile installs both). Without a monospace face WebContent aborts.
+    for f in /usr/share/fonts/liberation/Liberation*.ttf /usr/share/fonts/dejavu/DejaVuSans.ttf \
+             /usr/share/fonts/dejavu/DejaVuSans-Bold.ttf; do
+        [ -f "$f" ] || { echo "missing font $f (rebuild the image: REBUILD_IMAGE=1)" >&2; exit 1; }
+        install -m 0644 "$f" "$STAGE/share/Lagom/fonts/"
+    done
     ln -sfn share/Lagom "$STAGE/res"
 
     echo "==> Staged:"

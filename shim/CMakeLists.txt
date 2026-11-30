@@ -85,8 +85,13 @@ target_include_directories(violet_webview PRIVATE
 )
 target_include_directories(violet_webview SYSTEM PRIVATE "${LADYBIRD_BUILD}/vcpkg_installed/${LADYBIRD_VCPKG_TRIPLET}/include")
 # Flags of Meta/CMake/compile_options.cmake that change what headers mean.
-target_compile_options(violet_webview PRIVATE -fno-exceptions -fsigned-char -ffp-contract=off -Wno-c23-extensions)
-target_compile_definitions(violet_webview PRIVATE USE_FONTCONFIG=1)
+target_compile_options(violet_webview PRIVATE
+    -fno-exceptions -fsigned-char -ffp-contract=off -fstrict-flex-arrays=2 -ftrivial-auto-var-init=zero
+    -fno-omit-frame-pointer -fno-semantic-interposition -fvisibility=hidden -fvisibility-inlines-hidden
+    -fconstexpr-steps=16777216 -Wno-c23-extensions -Wno-user-defined-literals -Wno-invalid-offsetof
+    -Wno-unqualified-std-cast-call -Wno-implicit-const-int-float-conversion
+)
+target_compile_definitions(violet_webview PRIVATE USE_FONTCONFIG=1 ENABLE_COMPILETIME_FORMAT_CHECK _FILE_OFFSET_BITS=64)
 
 target_link_directories(violet_webview PRIVATE "${LADYBIRD_BUILD}/lib" "${LADYBIRD_BUILD}/lib64")
 # Target LibFoo is the file liblagom-foo.so (ladybird_lib() in Meta/CMake/targets.cmake); AK is liblagom-ak.so.
