@@ -176,6 +176,10 @@ fn data_dirs(name: &str) {
         std::env::set_var(var, &dir);
     }
     std::env::set_var("TMPDIR", "/tmp");
+    // One WebContent per tab, no process swap per site (patches/0007): the
+    // phone's memory, and site-bound network clients that refused a page's
+    // own images while a navigation's binding was in flight.
+    std::env::set_var("LADYBIRD_NO_SITE_ISOLATION", "1");
     // The shim's profile, caches and sockets (else $HOME/.violet-ladybird, a
     // /data dot name no app may use).
     std::env::set_var("VIOLET_LADYBIRD_DATA_DIR", data.join("profile"));
@@ -220,6 +224,30 @@ struct Chrome {
     kbd: Keyboard,
     typing: Typing,
     draft: String,
+    /// The whole draft is selected (as when the address field is first
+    /// tapped): the next character replaces it, Back clears it.
+    selected: bool,
+}
+
+/// A key pressed in the address field: what it does to `draft` when the
+/// whole of it is selected (replaced by what is typed, or cleared by Back)
+/// and otherwise. True when something changed.
+fn edit_address(kbd: &mut Keyboard, draft: &mut String, selected: &mut bool, key: Key) -> bool {
+    if *selected {
+        match key {
+            Key::Char(_) | Key::Typed(_) | Key::Space => {
+                draft.clear();
+                *selected = false;
+            }
+            Key::Back => {
+                draft.clear();
+                *selected = false;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    kbd.press(key, draft, MAX_ADDRESS)
 }
 
 impl Chrome {
@@ -244,6 +272,15 @@ impl Chrome {
         let face = self.fonts.regular(22.0);
         let room = ADDRESS_BOX.width() - 28;
         let shown = match self.typing {
+            Typing::Address if self.selected => {
+                // All of it selected: its start, highlighted.
+                let s = face.fit(&self.draft, room);
+                let x0 = ADDRESS_BOX.x0 + 12;
+                let h = face.ascent() - face.descent() + 8;
+                let y0 = ADDRESS_BOX.y0 + (ADDRESS_BOX.height() - h) / 2;
+                c.fill(Rect::new(x0, y0, (x0 + face.width(&s) + 4).min(ADDRESS_BOX.x1 - 10), y0 + h), colors::ACCENT);
+                s
+            }
             Typing::Address => {
                 // The end of the draft, where the caret is.
                 let mut tail: Vec<char> = self.draft.chars().collect();
@@ -380,7 +417,7 @@ fn main() {
             return;
         }
     };
-    let mut chrome = Chrome { fonts: Fonts::load(), kbd: Keyboard::address(), typing: Typing::Off, draft: String::new() };
+    let mut chrome = Chrome { fonts: Fonts::load(), kbd: Keyboard::address(), typing: Typing::Off, draft: String::new(), selected: false };
     // A touch in the page: where it went down, the last y, and whether it moved past SLOP.
     let mut touch: Option<(i32, i32, i32, bool)> = None;
 
@@ -449,9 +486,14 @@ fn main() {
                         redraw = true;
                     } else if ADDRESS_BOX.contains(x, y) {
                         if chrome.typing != Typing::Address {
+                            // The address, all selected: typing replaces it.
                             chrome.typing = Typing::Address;
                             chrome.draft = page.borrow().url.clone();
+                            chrome.selected = true;
                             resize(view, &chrome);
+                        } else {
+                            // A second tap: a caret at the end, to edit it.
+                            chrome.selected = false;
                         }
                         redraw = true;
                     } else if y >= TOP_BAR_H && y < chrome.page_bottom() {
@@ -528,7 +570,7 @@ fn press(chrome: &mut Chrome, view: *mut ffi::VioletWebView, key: Key) -> bool {
                 resize(view, chrome);
                 return true;
             }
-            chrome.kbd.press(key, &mut chrome.draft, MAX_ADDRESS)
+            edit_address(&mut chrome.kbd, &mut chrome.draft, &mut chrome.selected, key)
         }
         Typing::Page | Typing::Off => {
             let mut typed = String::new();
@@ -550,7 +592,27 @@ fn press(chrome: &mut Chrome, view: *mut ffi::VioletWebView, key: Key) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::address_to_url;
+    use super::{address_to_url, edit_address};
+    use violet::keyboard::{Key, Keyboard};
+
+    #[test]
+    fn a_selected_address_is_replaced_or_cleared() {
+        let mut kbd = Keyboard::address();
+        let (mut d, mut sel) = (String::from("https://old.example/"), true);
+        assert!(edit_address(&mut kbd, &mut d, &mut sel, Key::Char('c')));
+        assert_eq!((d.as_str(), sel), ("c", false), "the first letter replaces it");
+        assert!(edit_address(&mut kbd, &mut d, &mut sel, Key::Char('n')));
+        assert_eq!(d, "cn");
+        let (mut d, mut sel) = (String::from("https://old.example/"), true);
+        assert!(edit_address(&mut kbd, &mut d, &mut sel, Key::Back));
+        assert_eq!((d.as_str(), sel), ("", false), "Back clears it all");
+        let (mut d, mut sel) = (String::from("abc"), false);
+        assert!(edit_address(&mut kbd, &mut d, &mut sel, Key::Back));
+        assert_eq!(d, "ab", "not selected: Back deletes one");
+        let (mut d, mut sel) = (String::from("abc"), true);
+        edit_address(&mut kbd, &mut d, &mut sel, Key::Shift);
+        assert_eq!((d.as_str(), sel), ("abc", true), "Shift keeps the selection");
+    }
 
     #[test]
     fn addresses() {

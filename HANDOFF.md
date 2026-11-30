@@ -66,12 +66,22 @@ with their bytes; 64 loopback pipes per app; helpers reaped with their browser.
 
 ## Next
 
-1. Grant network: launch with `https://example.com/` as the first page and tap
-   Allow on the phone's prompt; then check example.com and a large site
-   (Wikipedia) with scrolling.
+1. Working on the phone (November 30, 2026): example.com, google.com and
+   cnn.com (with images) load; the address field selects all on a tap.
+   Restarting the phone or the app must not be done mid-write: SQLite then
+   fails to reopen Ladybird.db (code 522, a short read in
+   `PRAGMA journal_mode=WAL`), and patch 0006 sets the database aside
+   (`*.broken`), losing history. Find the short read.
+   - Some third-party hosts fail with "Unable to connect" (probably the network
+     bridge's socket limit under many parallel connections).
+   - Pages lay out a little wider than the 360 px viewport.
+   - The phone hangs on `moto-package reboot` / reboot-bootloader at times;
+     hold Power (or Volume Down + Power for fastboot).
 2. Bundle a CJK font (Noto Sans CJK); fix the chrome's two icon glyphs.
 3. Drop ANGLE/libGLES (~10 MiB) and unused helpers from the bundle.
 4. Speed up the background bundle check (~1-2 MB/s now) or verify per file on
    first read.
-5. linkat (fontconfig's lock), inotify (time zone watch) and membarrier are
+5. Site isolation is off (`LADYBIRD_NO_SITE_ISOLATION`, patch 0007): with it,
+   site-bound network clients refused a page's own images.
+6. linkat (fontconfig's lock), inotify (time zone watch) and membarrier are
    unimplemented and tolerated.

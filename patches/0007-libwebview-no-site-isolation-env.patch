@@ -1,0 +1,14 @@
+diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
+index 653c87eb..bd268f20 100644
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -1729,6 +1729,9 @@ TabProcesses Application::tab_processes() const
+     // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.
+     if (browser_options().debug_helper_processes.contains_slow(ProcessType::WebContent))
+         return TabProcesses::PerTabWithoutSiteIsolation;
++    // An embedder with little memory (VioletOS phones) keeps one WebContent per tab and no site-bound clients.
++    if (getenv("LADYBIRD_NO_SITE_ISOLATION"))
++        return TabProcesses::PerTabWithoutSiteIsolation;
+     return m_settings->tab_settings().tab_processes;
+ }
+ 
