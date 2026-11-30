@@ -290,6 +290,26 @@ impl Chrome {
     }
 }
 
+/// The page to open first when no argument names one: the first line of
+/// /data/NAME/start-url, if there is one (set over USB with
+/// `moto-package data-push=NAME/start-url`).
+fn start_url_file(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(PathBuf::from("/data").join(name).join("start-url")).ok()?;
+    let line = text.lines().next()?.trim().to_string();
+    (!line.is_empty()).then_some(line)
+}
+
+/// Ladybird's network process (libexec/ladybird-net) is never in front, so
+/// VioletOS cannot ask the user for it. The net grant is the app's (every
+/// program of the bundle shares it), so the browser asks once here: a socket
+/// made while it is in front waits for the user's answer to the prompt.
+fn ask_for_network() {
+    match std::net::UdpSocket::bind("0.0.0.0:0") {
+        Ok(_) => log("violet-ladybird: network allowed"),
+        Err(e) => log(&format!("violet-ladybird: no network: {e}")),
+    }
+}
+
 fn load(view: *mut ffi::VioletWebView, url: &str) {
     unsafe { ffi::violet_webview_load(view, url.as_ptr() as *const c_char, url.len()) };
 }
@@ -299,6 +319,11 @@ fn main() {
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("ladybird-web").to_string();
     data_dirs(&name);
     log(&format!("violet-ladybird: bundle {} starting LibWebView", root.display()));
+    let start = std::env::args().nth(1).or_else(|| start_url_file(&name));
+    // A local first page (data:, about:, file:) needs no network yet.
+    if !start.as_deref().and_then(address_to_url).is_some_and(|u| u.starts_with("data:") || u.starts_with("about:") || u.starts_with("file:")) {
+        ask_for_network();
+    }
 
     let res = CString::new(root.join("share/Lagom").to_string_lossy().into_owned()).unwrap();
     let libexec = CString::new(root.join("libexec").to_string_lossy().into_owned()).unwrap();
@@ -335,7 +360,9 @@ fn main() {
         ffi::violet_webview_set_text_input_callback(view, Some(on_text_input_state));
         ffi::violet_webview_set_notice_callback(view, Some(on_notice));
     }
-    let first = std::env::args().nth(1).and_then(|a| address_to_url(&a)).unwrap_or_else(|| HOME_PAGE.into());
+    let first = start
+        .and_then(|a| address_to_url(&a))
+        .unwrap_or_else(|| HOME_PAGE.into());
     page.borrow_mut().url = first.clone();
     load(view, &first);
 
