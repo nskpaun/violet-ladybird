@@ -1,0 +1,17 @@
+diff --git a/Libraries/LibDatabase/Database.cpp b/Libraries/LibDatabase/Database.cpp
+index 2e458bcd..239aeda0 100644
+--- a/Libraries/LibDatabase/Database.cpp
++++ b/Libraries/LibDatabase/Database.cpp
+@@ -82,6 +82,12 @@ ErrorOr<NonnullRefPtr<Database>> Database::create(sqlite3* sql_database, Options
+ {
+     auto database = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) Database(sql_database, move(database_path))));
+ 
++    // VioletOS: one process opens each database, and the phone cannot map a
++    // file MAP_SHARED, which WAL's -shm index needs (SQLITE_PROTOCOL,
++    // "locking protocol"). In exclusive locking mode SQLite keeps the WAL
++    // index in heap memory instead.
++    SQL_TRY(sqlite3_exec(sql_database, "PRAGMA locking_mode=EXCLUSIVE;", nullptr, nullptr, nullptr));
++
+     options.journal_mode = TRY(database->set_journal_mode_pragma(options.journal_mode));
+     TRY(database->set_synchronous_pragma(options.synchronous));
+     TRY(database->set_foreign_keys_pragma(options.foreign_keys));
