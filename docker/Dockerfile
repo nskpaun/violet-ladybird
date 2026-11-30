@@ -18,12 +18,13 @@ RUN apk add --no-cache \
     fontconfig-dev \
     git \
     gperf \
+    libdrm-dev \
     libtool \
     linux-headers \
     lld \
     llvm \
     nasm \
-    ninja \
+    ninja-build \
     nodejs \
     patchelf \
     perl \
@@ -42,6 +43,9 @@ ENV RUSTUP_HOME=/opt/rustup \
     PATH=/opt/cargo/bin:/usr/lib/ccache/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-    sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+    sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable && \
+    rustup toolchain install 1.98.0 --profile minimal
+
+RUN ln -sf /usr/lib/ninja-build/bin/ninja /usr/local/bin/ninja
 
 WORKDIR /workspace
