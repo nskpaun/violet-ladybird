@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build upstream Ladybird for aarch64 Alpine (musl): headless, shared libraries, JS JIT off,
+# Build upstream Ladybird for aarch64 Alpine (musl): headless, shared libraries, JS JIT off unless JS_JIT=ON,
 # CPU painting (no Vulkan). Then stage the engine into build/stage/{bin,libexec,lib,share/Lagom}.
 #
 # Run inside the builder image, from the host:
@@ -9,6 +9,8 @@
 #   STEPS   space-separated subset of "patch vcpkg configure build stage" (default: all of them)
 #   JOBS    parallel build jobs (default: nproc)
 #   STRIP   1 (default) strips the staged ELFs of symbols they do not need; 0 keeps them
+#   JS_JIT  ON builds LibJS's optimizing JIT (VioletOS gives it code memory to an app
+#           whose manifest has `caps: jit`); OFF (default) runs JavaScript interpreted
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +24,7 @@ LADYBIRD_REPO="${LADYBIRD_REPO:-https://github.com/LadybirdBrowser/ladybird.git}
 LADYBIRD_COMMIT="${LADYBIRD_COMMIT:-21702e463c62b3d82f1994be8726c43689713f33}"
 STEPS="${STEPS:-patch vcpkg configure build stage}"
 JOBS="${JOBS:-$(nproc)}"
+JS_JIT="${JS_JIT:-OFF}"
 INTERP=/lib/ld-musl-aarch64.so.1
 
 want() { [[ " $STEPS " == *" $1 "* ]]; }
@@ -97,7 +100,7 @@ fi
 
 # vcpkg installs the manifest's ports during the configure step.
 if want configure; then
-    echo "==> Configuring Ladybird (aarch64-alpine-linux-musl, headless, shared libs, JIT off)..."
+    echo "==> Configuring Ladybird (aarch64-alpine-linux-musl, headless, shared libs, JIT $JS_JIT)..."
     cmake -S "$UPSTREAM" -B "$BUILD_DIR" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$VCPKG_DIR/scripts/buildsystems/vcpkg.cmake" \
@@ -108,7 +111,7 @@ if want configure; then
         -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
         -DLAGOM_USE_LINKER=lld \
         -DBUILD_SHARED_LIBS=ON \
-        -DENABLE_JS_JIT=OFF \
+        -DENABLE_JS_JIT="$JS_JIT" \
         -DENABLE_GUI_TARGETS=ON \
         -DLADYBIRD_HEADLESS_SERVICES_ONLY=ON \
         -DLADYBIRD_BUILD_QT=OFF \

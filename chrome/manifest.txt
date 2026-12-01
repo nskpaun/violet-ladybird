@@ -1,2 +1,3 @@
 # What Violet Ladybird may use (runtime/open/policy.rs; packed into the bundle by scripts/pack-bundle.py).
-caps: net
+# jit: LibJS's optimizing JIT writes code into JIT regions (runtime/open/vma.rs PROT_JIT).
+caps: net jit
