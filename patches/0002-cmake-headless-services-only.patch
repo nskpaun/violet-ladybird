@@ -1,0 +1,29 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ff886075..020dfd3e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -130,7 +130,10 @@ if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS))
+     endif()
+ endif()
+ 
+-if (ENABLE_GUI_TARGETS)
++if (ENABLE_GUI_TARGETS AND LADYBIRD_HEADLESS_SERVICES_ONLY)
++    # Violet: the engine and its helper processes without the Qt UI, for an embedder that links LibWebView itself.
++    add_subdirectory(Services)
++elseif (ENABLE_GUI_TARGETS)
+     add_subdirectory(Services)
+     add_subdirectory(UI)
+ 
+diff --git a/Meta/CMake/check_for_dependencies.cmake b/Meta/CMake/check_for_dependencies.cmake
+index 018b8108..f1ed04ab 100644
+--- a/Meta/CMake/check_for_dependencies.cmake
++++ b/Meta/CMake/check_for_dependencies.cmake
+@@ -182,7 +182,7 @@ else()
+     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
+ endif()
+ 
+-if (ENABLE_GUI_TARGETS AND NOT ANDROID)
++if (ENABLE_GUI_TARGETS AND NOT ANDROID AND NOT LADYBIRD_HEADLESS_SERVICES_ONLY)
+     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+     if (NOT APPLE)
+         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)

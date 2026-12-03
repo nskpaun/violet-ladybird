@@ -23,6 +23,13 @@ DOCKER_ARGS=(
     -w /workspace
 )
 
+# Pass build-script knobs through to the container.
+for var in STEPS JOBS STRIP JS_JIT; do
+    if [ -n "${!var:-}" ]; then
+        DOCKER_ARGS+=(-e "$var=${!var}")
+    fi
+done
+
 if [ -d "$VIOLETOS_DIR" ]; then
     DOCKER_ARGS+=(-v "$VIOLETOS_DIR:/violetos:ro")
 fi

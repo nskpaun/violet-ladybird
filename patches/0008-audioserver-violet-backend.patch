@@ -1,0 +1,230 @@
+diff --git a/Meta/CMake/audio.cmake b/Meta/CMake/audio.cmake
+index 2fa79829..984f459e 100644
+--- a/Meta/CMake/audio.cmake
++++ b/Meta/CMake/audio.cmake
+@@ -1,5 +1,10 @@
+ include_guard()
+ 
++# An audio backend chosen by the build (VIOLET: VioletOS's /dev/violet/audio) is not probed for.
++if (DEFINED LADYBIRD_AUDIO_BACKEND)
++    return()
++endif()
++
+ # Audio backend -- how we output audio to the speakers.
+ if (APPLE AND NOT IOS)
+     set(LADYBIRD_AUDIO_BACKEND "AUDIO_UNIT")
+diff --git a/Services/AudioServer/CMakeLists.txt b/Services/AudioServer/CMakeLists.txt
+index 80e60a59..df497d0c 100644
+--- a/Services/AudioServer/CMakeLists.txt
++++ b/Services/AudioServer/CMakeLists.txt
+@@ -54,6 +54,10 @@ elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
+     find_library(CORE_AUDIO CoreAudio REQUIRED)
+     find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
+     target_link_libraries(audioserverservice PRIVATE ${AUDIO_TOOLBOX} ${CORE_AUDIO} ${CORE_FOUNDATION})
++elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "VIOLET")
++    target_sources(audioserverservice PRIVATE PlaybackStreamViolet.cpp)
++    target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1)
++    target_compile_definitions(AudioServer PRIVATE AUDIOSERVER_VIOLET_BACKEND=1)
+ elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "WASAPI")
+     target_sources(audioserverservice PRIVATE PlaybackStreamWasapi.cpp)
+     target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1)
+diff --git a/Services/AudioServer/PlaybackStreamViolet.cpp b/Services/AudioServer/PlaybackStreamViolet.cpp
+new file mode 100644
+index 00000000..c37cd707
+--- /dev/null
++++ b/Services/AudioServer/PlaybackStreamViolet.cpp
+@@ -0,0 +1,178 @@
++/*
++ * Copyright (c) 2026-present, the Ladybird developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++// VioletOS: the platform's audio device is /dev/violet/audio, which takes 48 kHz stereo signed 16-bit PCM by
++// write(2) and mixes every open stream. A write blocks while the device's ring (about a third of a second) is
++// full, which is what paces this thread.
++
++#include <AK/Atomic.h>
++#include <AK/ConditionVariable.h>
++#include <AK/Mutex.h>
++#include <AK/Time.h>
++#include <AudioServer/PlatformAudio.h>
++#include <LibAudio/ChannelMap.h>
++#include <LibCore/EventLoop.h>
++#include <LibCore/ThreadedPromise.h>
++#include <LibThreading/Thread.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace Audio {
++
++static constexpr u32 violet_sample_rate = 48'000;
++static constexpr size_t violet_channels = 2;
++// 10 ms a request: short enough that a pause is heard at once, long enough that the callback is cheap.
++static constexpr size_t violet_frames_per_request = 480;
++// What is queued in the device when a request is made, at most (its ring), as the time the request plays at.
++static constexpr i64 violet_device_latency_ms = 60;
++
++class PlaybackStreamViolet final : public PlaybackStream {
++public:
++    struct State : public AtomicRefCounted<State> {
++        Mutex mutex;
++        ConditionVariable wake { mutex };
++        bool playing { false };
++        bool exit { false };
++        Atomic<float> volume { 1.0f };
++        int fd { -1 };
++    };
++
++    explicit PlaybackStreamViolet(NonnullRefPtr<State> state)
++        : m_state(move(state))
++    {
++    }
++
++    virtual ~PlaybackStreamViolet() override
++    {
++        MutexLocker locker { m_state->mutex };
++        m_state->exit = true;
++        m_state->wake.broadcast();
++    }
++
++    virtual SampleSpecification sample_specification() const override
++    {
++        return SampleSpecification { violet_sample_rate, ChannelMap::stereo() };
++    }
++
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> resume() override
++    {
++        return set_playing(true);
++    }
++
++    // The device plays out what it was given; nothing more is asked for.
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> drain_buffer_and_suspend() override
++    {
++        return set_playing(false);
++    }
++
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> discard_buffer_and_suspend() override
++    {
++        return set_playing(false);
++    }
++
++    virtual void notify_data_available() override
++    {
++        MutexLocker locker { m_state->mutex };
++        m_state->wake.broadcast();
++    }
++
++    virtual NonnullRefPtr<Core::ThreadedPromise<void>> set_volume(double volume) override
++    {
++        m_state->volume.store(static_cast<float>(clamp(volume, 0.0, 1.0)));
++        auto promise = Core::ThreadedPromise<void>::create();
++        promise->resolve();
++        return promise;
++    }
++
++private:
++    NonnullRefPtr<Core::ThreadedPromise<void>> set_playing(bool playing)
++    {
++        {
++            MutexLocker locker { m_state->mutex };
++            m_state->playing = playing;
++            m_state->wake.broadcast();
++        }
++        auto promise = Core::ThreadedPromise<void>::create();
++        promise->resolve();
++        return promise;
++    }
++
++    NonnullRefPtr<State> m_state;
++};
++
++static bool write_all(int fd, ReadonlyBytes bytes)
++{
++    while (!bytes.is_empty()) {
++        auto written = ::write(fd, bytes.data(), bytes.size());
++        if (written < 0) {
++            if (errno == EINTR || errno == EAGAIN)
++                continue;
++            return false;
++        }
++        bytes = bytes.slice(static_cast<size_t>(written));
++    }
++    return true;
++}
++
++NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(OutputState initial_output_state, u32, PlaybackStream::AudioDataRequestCallback data_request_callback)
++{
++    VERIFY(data_request_callback);
++    auto promise = PlaybackStream::CreatePromise::construct();
++
++    int fd = ::open("/dev/violet/audio", O_WRONLY | O_CLOEXEC);
++    if (fd < 0) {
++        auto error = Error::from_errno(errno);
++        warnln("VioletOS audio: /dev/violet/audio: {}", error);
++        promise->reject(move(error));
++        return promise;
++    }
++
++    auto state = MUST(adopt_nonnull_ref_or_enomem(new (nothrow) PlaybackStreamViolet::State()));
++    state->fd = fd;
++    state->playing = initial_output_state == OutputState::Playing;
++    auto stream = MUST(adopt_nonnull_ref_or_enomem(new (nothrow) PlaybackStreamViolet(state)));
++
++    auto thread = MUST(Threading::Thread::try_create("Audio Output"sv, [state, data_request_callback = move(data_request_callback)]() mutable -> intptr_t {
++        Array<float, violet_frames_per_request * violet_channels> samples;
++        Array<i16, violet_frames_per_request * violet_channels> pcm;
++        while (true) {
++            {
++                MutexLocker locker { state->mutex };
++                while (!state->playing && !state->exit)
++                    state->wake.wait();
++                if (state->exit)
++                    break;
++            }
++            auto plays_at = MonotonicTime::now() + AK::Duration::from_milliseconds(violet_device_latency_ms);
++            auto written = data_request_callback(samples.span(), plays_at);
++            if (written.is_empty()) {
++                // Nothing to play yet: wait to be told there is (notify_data_available), or look again shortly.
++                ::usleep(5'000);
++                continue;
++            }
++            auto volume = state->volume.load();
++            for (size_t i = 0; i < written.size(); i++) {
++                auto sample = clamp(written[i] * volume, -1.0f, 1.0f);
++                pcm[i] = static_cast<i16>(sample * 32767.0f);
++            }
++            if (!write_all(state->fd, ReadonlyBytes { pcm.data(), written.size() * sizeof(i16) })) {
++                warnln("VioletOS audio: write: {}", Error::from_errno(errno));
++                break;
++            }
++        }
++        ::close(state->fd);
++        return 0;
++    }));
++    thread->start();
++    thread->detach();
++
++    promise->resolve(move(stream));
++    return promise;
++}
++
++}
+diff --git a/Services/AudioServer/main.cpp b/Services/AudioServer/main.cpp
+index cc293910..de35cbdb 100644
+--- a/Services/AudioServer/main.cpp
++++ b/Services/AudioServer/main.cpp
+@@ -78,6 +78,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
+     if (!disable_sandbox)
+         TRY(AudioServer::apply_sandbox(mach_server_name));
+ 
++#if defined(AUDIOSERVER_VIOLET_BACKEND)
++    // VioletOS runs LibWebView as upstream's headless modes do (its views are the system's own, not windows), and
++    // is no test run: what a page plays is heard.
++    is_headless = false;
++#endif
+     if (is_headless) {
+         AudioServer::Tabs::the().set_audio_output(Audio::AudioOutput::Null);
+     } else {

@@ -1,0 +1,46 @@
+diff --git a/vcpkg.json b/vcpkg.json
+index fc4b332e..a283d802 100644
+--- a/vcpkg.json
++++ b/vcpkg.json
+@@ -49,11 +49,7 @@
+         "opus",
+         "vpx",
+         "zlib",
+-        "ladybird-components",
+-        {
+-          "name": "vulkan",
+-          "platform": "linux"
+-        }
++        "ladybird-components"
+       ]
+     },
+     {
+@@ -227,8 +223,7 @@
+         "freetype",
+         "fontconfig",
+         "harfbuzz",
+-        "icu",
+-        "vulkan"
++        "icu"
+       ]
+     },
+     {
+@@ -248,15 +243,15 @@
+     },
+     {
+       "name": "vulkan",
+-      "platform": "linux | bsd | android"
++      "platform": "bsd | android"
+     },
+     {
+       "name": "vulkan-headers",
+-      "platform": "linux | bsd | android"
++      "platform": "bsd | android"
+     },
+     {
+       "name": "vulkan-memory-allocator",
+-      "platform": "linux | bsd | android"
++      "platform": "bsd | android"
+     },
+     "wuffs",
+     "zlib",

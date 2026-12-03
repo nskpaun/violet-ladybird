@@ -1,0 +1,66 @@
+diff --git a/Libraries/LibDatabase/Database.cpp b/Libraries/LibDatabase/Database.cpp
+index 2e458bcd..ea449930 100644
+--- a/Libraries/LibDatabase/Database.cpp
++++ b/Libraries/LibDatabase/Database.cpp
+@@ -14,6 +14,7 @@
+ #include <LibDatabase/ResultRow.h>
+ 
+ #include <sqlite3.h>
++#include <stdio.h>
+ 
+ namespace Database {
+ 
+@@ -71,17 +72,50 @@ ErrorOr<NonnullRefPtr<Database>> Database::create_memory_backed(Options options)
+ 
+ ErrorOr<NonnullRefPtr<Database>> Database::create(ByteString const& directory, StringView name, Options options)
+ {
++    // VioletOS: SQLite's own account of each failure (its extended code, and
++    // the system call and errno behind an I/O error) in the log.
++    static bool logging = [] {
++        sqlite3_config(SQLITE_CONFIG_LOG, +[](void*, int code, char const* message) { warnln("sqlite ({}): {}", code, message); }, nullptr);
++        return true;
++    }();
++    (void)logging;
++
+     TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+     LexicalPath database_path { ByteString::formatted("{}/{}.db", directory, name) };
+-    sqlite3* sql_database { nullptr };
+-    SQL_TRY(sqlite3_open(database_path.string().characters(), &sql_database));
+-    return create(sql_database, options, database_path);
++    auto open = [&]() -> ErrorOr<NonnullRefPtr<Database>> {
++        sqlite3* sql_database { nullptr };
++        SQL_TRY(sqlite3_open(database_path.string().characters(), &sql_database));
++        return create(sql_database, options, database_path);
++    };
++    auto database = open();
++    if (!database.is_error())
++        return database;
++    // VioletOS: a database the browser cannot open (left mid-write when the
++    // app was ended) is set aside rather than keeping the browser from starting.
++    warnln("LibDatabase: {} cannot be opened ({}); starting it afresh", database_path.string(), database.error());
++    for (auto suffix : { ""sv, "-wal"sv, "-shm"sv, "-journal"sv }) {
++        auto path = ByteString::formatted("{}{}", database_path.string(), suffix);
++        (void)::rename(path.characters(), ByteString::formatted("{}.broken", path).characters());
++    }
++    database = open();
++    if (!database.is_error())
++        return database;
++    // VioletOS: nor could it be set aside (the volume refuses the file):
++    // the browser still starts, keeping this database in memory until it ends.
++    warnln("LibDatabase: {} cannot be opened afresh either ({}); kept in memory for this session", database_path.string(), database.error());
++    return create_memory_backed(options);
+ }
+ 
+ ErrorOr<NonnullRefPtr<Database>> Database::create(sqlite3* sql_database, Options options, Optional<LexicalPath> database_path)
+ {
+     auto database = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) Database(sql_database, move(database_path))));
+ 
++    // VioletOS: one process opens each database, and the phone cannot map a
++    // file MAP_SHARED, which WAL's -shm index needs (SQLITE_PROTOCOL,
++    // "locking protocol"). In exclusive locking mode SQLite keeps the WAL
++    // index in heap memory instead.
++    SQL_TRY(sqlite3_exec(sql_database, "PRAGMA locking_mode=EXCLUSIVE;", nullptr, nullptr, nullptr));
++
+     options.journal_mode = TRY(database->set_journal_mode_pragma(options.journal_mode));
+     TRY(database->set_synchronous_pragma(options.synchronous));
+     TRY(database->set_foreign_keys_pragma(options.foreign_keys));
