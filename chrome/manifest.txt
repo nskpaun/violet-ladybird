@@ -1,3 +1,5 @@
 # What Violet Ladybird may use (runtime/open/policy.rs; packed into the bundle by scripts/pack-bundle.py).
 # jit: LibJS's optimizing JIT writes code into JIT regions (runtime/open/vma.rs PROT_JIT).
-caps: net jit
+# audio-out: the AudioServer (libexec/ladybird-audio) writes what pages play to /dev/violet/audio
+# (patches/0008-audioserver-violet-backend.patch).
+caps: net jit audio-out

@@ -119,6 +119,7 @@ if want configure; then
         -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF \
         -DLADYBIRD_BASELINE_CPU_TARGET=ON \
         -DLADYBIRD_AARCH64_BASELINE=armv8-a \
+        -DLADYBIRD_AUDIO_BACKEND=VIOLET \
         -DBUILD_TESTING=OFF \
         -DLADYBIRD_CACHE_DIR="$ROOT/build/ladybird-cache"
 fi
