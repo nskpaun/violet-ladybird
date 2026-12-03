@@ -10,16 +10,26 @@
 //! scrolls it. The keyboard edits the address (Go loads it), or types into
 //! the page when opened with the keyboard button. A Bluetooth keyboard types
 //! wherever the on-screen one would.
+//!
+//! Nothing waits on Ladybird to look alive: the toolbar is on screen before
+//! the engine has started, a load shows a progress bar from the moment it is
+//! asked for, a toolbar button shows it is pressed and acts when released,
+//! and a tap on the page leaves a mark where it landed (feedback.rs).
+mod feedback;
 mod ffi;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
+use std::time::Instant;
+
+use feedback::{Button, Mark, Progress, FRAME_MS};
 
 use violet::device::{FOCUS_GAINED, FOCUS_LOST, LIFECYCLE, QUIT, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::keyboard::{self, Key, Keyboard, TOP as KEYBOARD_TOP};
-use violet::{button, colors, home, log, paper, rgb, Canvas, Fonts, Rect, Screen, H, W};
+use violet::{button, colors, home, log, paper, rgb, Canvas, Color, Fonts, Rect, Screen, H, W};
 
 const TOP_BAR_H: i32 = 152;
 const BACK_BOX: Rect = Rect::new(200, 84, 262, 142);
@@ -46,6 +56,10 @@ struct Page {
     url: String,
     title: String,
     loading: bool,
+    /// Since the loop last looked: a load started, one finished, the page painted.
+    started: bool,
+    finished: bool,
+    painted: bool,
     dirty: bool,
 }
 
@@ -83,6 +97,7 @@ unsafe extern "C" fn on_paint(user_data: *mut c_void, bgra: *const u8, width: u3
     }
     st.frame_w = w;
     st.frame_h = h;
+    st.painted = true;
     st.dirty = true;
 }
 
@@ -107,6 +122,7 @@ unsafe extern "C" fn on_load_start(user_data: *mut c_void, ptr: *const c_char, l
             st.url = url;
         }
         st.loading = true;
+        st.started = true;
         st.dirty = true;
     }
 }
@@ -118,6 +134,7 @@ unsafe extern "C" fn on_load_finish(user_data: *mut c_void, ptr: *const c_char, 
             st.url = url;
         }
         st.loading = false;
+        st.finished = true;
         st.dirty = true;
     }
 }
@@ -227,7 +244,105 @@ struct Chrome {
     /// The whole draft is selected (as when the address field is first
     /// tapped): the next character replaces it, Back clears it.
     selected: bool,
+    /// The load progress bar.
+    progress: Progress,
+    /// The toolbar button under the finger, drawn pressed; it acts when the
+    /// finger lifts over it.
+    pressed: Option<Button>,
+    /// The mark of the last touch on the page.
+    mark: Option<Mark>,
 }
+
+/// Where each toolbar button is.
+fn button_box(b: Button) -> Rect {
+    match b {
+        Button::Home => violet::HOME_BOX,
+        Button::Back => BACK_BOX,
+        Button::Reload => RELOAD_BOX,
+        Button::Keys => KEYS_BOX,
+    }
+}
+
+fn button_at(x: i32, y: i32) -> Option<Button> {
+    [Button::Home, Button::Back, Button::Reload, Button::Keys].into_iter().find(|&b| button_box(b).contains(x, y))
+}
+
+/// The progress bar: its strip at the toolbar's foot.
+const BAR: Rect = Rect::new(0, TOP_BAR_H - 6, W as i32, TOP_BAR_H);
+
+/// The host of a URL, for the placeholder ("www.example.com").
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// Where the page's placeholder spinner is, and its box.
+const SPIN_X: f32 = (W / 2) as f32;
+const SPIN_Y: f32 = (TOP_BAR_H + 300) as f32;
+const SPIN_BOX: Rect = Rect::new(W as i32 / 2 - 40, TOP_BAR_H + 260, W as i32 / 2 + 40, TOP_BAR_H + 340);
+
+/// A spinner: a faint ring and a quarter-turn arc going round.
+fn spinner(c: &mut Canvas, bg: Color, now: u64) {
+    c.fill(SPIN_BOX, bg);
+    c.ring(SPIN_X, SPIN_Y, 26.0, 6.0, violet::mix(bg, colors::ACCENT, 0.25));
+    let a = feedback::spin(now);
+    c.arc(SPIN_X, SPIN_Y, 26.0, 6.0, a, a + 1.6, colors::ACCENT);
+}
+
+fn centre(r: Rect) -> (f32, f32) {
+    ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
+}
+
+/// ↻: most of a circle and an arrowhead at its open end.
+fn reload_icon(c: &mut Canvas, r: Rect, ink: Color) {
+    use std::f32::consts::PI;
+    let (cx, cy) = centre(r);
+    let rad = 11.0;
+    let end = -0.35 * PI;
+    c.arc(cx, cy, rad, 3.0, -PI, end, ink);
+    c.arc(cx, cy, rad, 3.0, 0.15 * PI, PI, ink);
+    // The arrowhead, at the arc's end, pointing round.
+    let (ex, ey) = (cx + rad * end.cos(), cy + rad * end.sin());
+    c.triangle([[ex - 6.0, ey - 6.0], [ex + 7.0, ey - 2.0], [ex - 1.0, ey + 7.0]], ink);
+}
+
+/// ×: two strokes.
+fn stop_icon(c: &mut Canvas, r: Rect, ink: Color) {
+    let (cx, cy) = centre(r);
+    let d = 9.0;
+    c.line(cx - d, cy - d, cx + d, cy + d, 3.0, ink);
+    c.line(cx - d, cy + d, cx + d, cy - d, 3.0, ink);
+}
+
+/// A keyboard: a rounded outline, two rows of keys and a space bar.
+fn keyboard_icon(c: &mut Canvas, r: Rect, ink: Color, bg: Color) {
+    let (cx, cy) = centre(r);
+    let (cx, cy) = (cx as i32, cy as i32);
+    let outline = Rect::new(cx - 17, cy - 11, cx + 17, cy + 11);
+    c.round_rect(outline, 4.0, ink);
+    c.round_rect(outline.inset(2), 3.0, bg);
+    for row in 0..2 {
+        for k in 0..5 {
+            let x = cx - 12 + k * 6;
+            let y = cy - 6 + row * 5;
+            c.fill(Rect::new(x, y, x + 3, y + 3), ink);
+        }
+    }
+    c.fill(Rect::new(cx - 8, cy + 5, cx + 8, cy + 7), ink);
+}
+
+/// The progress bar's strip as `bar` says (how far, how opaque).
+fn progress_bar(c: &mut Canvas, bar: Option<(f32, f32)>) {
+    c.fill(BAR, colors::BACKGROUND);
+    if let Some((f, a)) = bar {
+        let x1 = (BAR.width() as f32 * f.clamp(0.0, 1.0)) as i32;
+        let r = Rect::new(BAR.x0, BAR.y0 + 1, BAR.x0 + x1.max(6), BAR.y1 - 1);
+        c.round_rect_alpha(r, 2.0, colors::ACCENT, a.clamp(0.0, 1.0));
+    }
+}
+
+/// The placeholder background (before a page has painted).
+const PLACEHOLDER: Color = rgb(248, 246, 252);
 
 /// A key pressed in the address field: what it does to `draft` when the
 /// whole of it is selected (replaced by what is typed, or cleared by Back)
@@ -259,14 +374,32 @@ impl Chrome {
         }
     }
 
-    fn draw(&self, c: &mut Canvas, st: &Page) {
+    /// Whether a load is under way, as the user sees it (asked for, or
+    /// reported by Ladybird): Reload is then Stop.
+    fn loading(&self, st: &Page) -> bool {
+        st.loading || self.progress.loading()
+    }
+
+    fn button_bg(&self, b: Button, normal: Color) -> Color {
+        if self.pressed == Some(b) { paper::PAPER_PRESSED } else { normal }
+    }
+
+    /// The toolbar, its address and the progress bar.
+    fn draw_toolbar(&mut self, c: &mut Canvas, st: &Page, now: u64) {
         c.fill(Rect::new(0, 0, W as i32, TOP_BAR_H), colors::BACKGROUND);
         let label = self.fonts.medium(24.0);
-        button(c, &label, violet::HOME_BOX, "‹ Home", colors::PANEL, colors::INK);
-        button(c, &label, BACK_BOX, "‹", colors::PANEL, colors::INK);
-        button(c, &label, RELOAD_BOX, if st.loading { "×" } else { "↻" }, colors::PANEL, colors::INK);
-        let keys_bg = if self.typing == Typing::Page { colors::ACCENT } else { colors::PANEL };
-        button(c, &label, KEYS_BOX, "⌨", keys_bg, colors::INK);
+        button(c, &label, violet::HOME_BOX, "‹ Home", self.button_bg(Button::Home, colors::PANEL), colors::INK);
+        button(c, &label, BACK_BOX, "‹", self.button_bg(Button::Back, colors::PANEL), colors::INK);
+        // Reload, Stop and the keyboard are drawn: the fonts have no ↻ or ⌨.
+        button(c, &label, RELOAD_BOX, "", self.button_bg(Button::Reload, colors::PANEL), colors::INK);
+        if self.loading(st) {
+            stop_icon(c, RELOAD_BOX, colors::INK);
+        } else {
+            reload_icon(c, RELOAD_BOX, colors::INK);
+        }
+        let keys_bg = self.button_bg(Button::Keys, if self.typing == Typing::Page { colors::ACCENT } else { colors::PANEL });
+        button(c, &label, KEYS_BOX, "", keys_bg, colors::INK);
+        keyboard_icon(c, KEYS_BOX, if self.typing == Typing::Page { colors::BACKGROUND } else { colors::INK }, keys_bg);
 
         paper::slab(c, ADDRESS_BOX, 18.0, if self.typing == Typing::Address { paper::PAPER_PRESSED } else { colors::PANEL });
         let face = self.fonts.regular(22.0);
@@ -296,11 +429,20 @@ impl Chrome {
             }
         };
         let base = ADDRESS_BOX.y0 + (ADDRESS_BOX.height() + face.ascent() - face.descent()) / 2;
-        face.draw(c, &shown, ADDRESS_BOX.x0 + 14, base, colors::INK);
-        if st.loading {
-            c.fill(Rect::new(0, TOP_BAR_H - 4, W as i32, TOP_BAR_H), colors::ACCENT);
-        }
+        // A loading address is a shade dimmer: what is shown is not there yet.
+        let ink = if self.typing == Typing::Off && self.loading(st) { colors::MUTED } else { colors::INK };
+        face.draw(c, &shown, ADDRESS_BOX.x0 + 14, base, ink);
+        let bar = self.progress.bar(now);
+        progress_bar(c, bar);
+    }
 
+    /// Whether the page area is still the placeholder (no frame yet).
+    fn placeholder(st: &Page) -> bool {
+        !(st.frame_w > 0 && st.frame_h > 0 && st.frame.len() >= st.frame_w * st.frame_h)
+    }
+
+    /// The page (or its placeholder), the touch mark and the keyboard.
+    fn draw_page(&self, c: &mut Canvas, st: &Page, now: u64) {
         // The page, top-left aligned under the toolbar.
         let bottom = self.page_bottom();
         let rows = ((bottom - TOP_BAR_H).max(0) as usize).min(st.frame_h);
@@ -318,12 +460,37 @@ impl Chrome {
                 c.fill(Rect::new(0, TOP_BAR_H + rows as i32, W as i32, bottom), rgb(255, 255, 255));
             }
         } else {
-            c.fill(Rect::new(0, TOP_BAR_H, W as i32, bottom), rgb(248, 246, 252));
-            self.fonts.regular(30.0).centered(c, "Loading Ladybird…", 0, W as i32, TOP_BAR_H + 200, rgb(90, 80, 110));
+            // Before the first frame: where it is going, and that it is on its way.
+            c.fill(Rect::new(0, TOP_BAR_H, W as i32, bottom), PLACEHOLDER);
+            let host = host_of(&st.url);
+            let host = if host.is_empty() { "Ladybird" } else { host };
+            let face = self.fonts.medium(30.0);
+            face.centered(c, &face.fit(host, W as i32 - 80), 0, W as i32, TOP_BAR_H + 200, rgb(60, 50, 80));
+            spinner(c, PLACEHOLDER, now);
+        }
+        if let Some((r, a)) = self.mark.and_then(|m| m.look(now)) {
+            let m = self.mark.unwrap();
+            let (cx, cy) = (m.x as f32, m.y as f32);
+            let area = Rect::new((cx - r) as i32, (cy - r) as i32, (cx + r) as i32 + 1, (cy + r) as i32 + 1)
+                .intersect(Rect::new(0, TOP_BAR_H, W as i32, bottom));
+            c.set_clip(area);
+            c.round_rect_alpha(Rect::new((cx - r) as i32, (cy - r) as i32, (cx + r) as i32, (cy + r) as i32), r, colors::ACCENT, a);
+            c.reset_clip();
         }
         if self.typing != Typing::Off {
             self.kbd.draw(c, &self.fonts);
         }
+    }
+
+    fn draw(&mut self, c: &mut Canvas, st: &Page, now: u64) {
+        self.draw_toolbar(c, st, now);
+        self.draw_page(c, st, now);
+    }
+
+    /// Whether the page area changes over time now: a fading mark, or the
+    /// placeholder's spinner.
+    fn page_animating(&self, st: &Page, now: u64) -> bool {
+        self.mark.is_some_and(|m| m.look(now).is_some()) || Self::placeholder(st)
     }
 }
 
@@ -357,14 +524,91 @@ fn main() {
     data_dirs(&name);
     log(&format!("violet-ladybird: bundle {} starting LibWebView", root.display()));
     let start = std::env::args().nth(1).or_else(|| start_url_file(&name));
+    let first = start
+        .and_then(|a| address_to_url(&a))
+        .unwrap_or_else(|| HOME_PAGE.into());
+
+    // The screen first: the toolbar, the address and a spinner are up while
+    // Ladybird starts (seconds here), instead of nothing at all.
+    let clock = Instant::now();
+    let now = || clock.elapsed().as_millis() as u64;
+    let mut screen = match Screen::open() {
+        Ok(s) => s,
+        Err(e) => {
+            log(&format!("violet-ladybird: /dev/violet/screen: {e}"));
+            return;
+        }
+    };
+    let events = match violet::events() {
+        Ok(e) => e,
+        Err(e) => {
+            log(&format!("violet-ladybird: /dev/violet/events: {e}"));
+            return;
+        }
+    };
+    let mut chrome = Chrome {
+        fonts: Fonts::load(),
+        kbd: Keyboard::address(),
+        typing: Typing::Off,
+        draft: String::new(),
+        selected: false,
+        progress: Progress::default(),
+        pressed: None,
+        mark: None,
+    };
+    chrome.progress.requested(now());
+    let booting = Page {
+        wants_keyboard: None,
+        frame: Vec::new(),
+        frame_w: 0,
+        frame_h: 0,
+        url: first.clone(),
+        title: "Ladybird".into(),
+        loading: true,
+        started: false,
+        finished: false,
+        painted: false,
+        dirty: false,
+    };
+    {
+        let mut canvas = screen.canvas();
+        chrome.draw(&mut canvas, &booting, now());
+        screen.show_all(&canvas);
+    }
+
     // A local first page (data:, about:, file:) needs no network yet.
-    if !start.as_deref().and_then(address_to_url).is_some_and(|u| u.starts_with("data:") || u.starts_with("about:") || u.starts_with("file:")) {
+    if !(first.starts_with("data:") || first.starts_with("about:") || first.starts_with("file:")) {
         ask_for_network();
     }
 
     let res = CString::new(root.join("share/Lagom").to_string_lossy().into_owned()).unwrap();
     let libexec = CString::new(root.join("libexec").to_string_lossy().into_owned()).unwrap();
-    if unsafe { ffi::violet_webview_init(res.as_ptr(), libexec.as_ptr()) } != 0 {
+    // Ladybird starts on this thread (its event loop is this thread's), so
+    // the spinner and the bar turn on another meanwhile, in their own
+    // rectangles of the surface; nothing else draws until it is done.
+    let started = {
+        let done = AtomicBool::new(false);
+        let mut progress = chrome.progress;
+        std::thread::scope(|s| {
+            let screen = &mut screen;
+            let done = &done;
+            s.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let t = now();
+                    let mut canvas = screen.canvas();
+                    spinner(&mut canvas, PLACEHOLDER, t);
+                    progress_bar(&mut canvas, progress.bar(t));
+                    screen.show(&canvas, SPIN_BOX);
+                    screen.show(&canvas, BAR);
+                    std::thread::sleep(std::time::Duration::from_millis(FRAME_MS));
+                }
+            });
+            let ok = unsafe { ffi::violet_webview_init(res.as_ptr(), libexec.as_ptr()) } == 0;
+            done.store(true, Ordering::Relaxed);
+            ok
+        })
+    };
+    if !started {
         log("violet-ladybird: violet_webview_init failed");
         return;
     }
@@ -378,6 +622,9 @@ fn main() {
         url: String::new(),
         title: "Ladybird".into(),
         loading: true,
+        started: false,
+        finished: false,
+        painted: false,
         dirty: true,
     })));
     let callbacks = ffi::VioletWebViewCallbacks {
@@ -397,32 +644,30 @@ fn main() {
         ffi::violet_webview_set_text_input_callback(view, Some(on_text_input_state));
         ffi::violet_webview_set_notice_callback(view, Some(on_notice));
     }
-    let first = start
-        .and_then(|a| address_to_url(&a))
-        .unwrap_or_else(|| HOME_PAGE.into());
     page.borrow_mut().url = first.clone();
     load(view, &first);
 
-    let mut screen = match Screen::open() {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("violet-ladybird: /dev/violet/screen: {e}"));
-            return;
-        }
-    };
-    let events = match violet::events() {
-        Ok(e) => e,
-        Err(e) => {
-            log(&format!("violet-ladybird: /dev/violet/events: {e}"));
-            return;
-        }
-    };
-    let mut chrome = Chrome { fonts: Fonts::load(), kbd: Keyboard::address(), typing: Typing::Off, draft: String::new(), selected: false };
     // A touch in the page: where it went down, the last y, and whether it moved past SLOP.
     let mut touch: Option<(i32, i32, i32, bool)> = None;
+    // When the animations (bar, mark, spinner) were last drawn.
+    let mut drawn_at = 0u64;
 
     loop {
         let mut redraw = false;
+        let t = now();
+        // What Ladybird said since the last pass, for the progress bar.
+        {
+            let mut st = page.borrow_mut();
+            if std::mem::take(&mut st.started) {
+                chrome.progress.started(t);
+            }
+            if std::mem::take(&mut st.painted) {
+                chrome.progress.painted(t);
+            }
+            if std::mem::take(&mut st.finished) {
+                chrome.progress.finished(t);
+            }
+        }
         // The page asks for the keyboard when a text field takes focus, and
         // lets it go when none has it (the address field keeps its own).
         let wants = page.borrow_mut().wants_keyboard.take();
@@ -463,7 +708,7 @@ fn main() {
                 if chrome.typing == Typing::Off {
                     chrome.typing = Typing::Page;
                 }
-                redraw |= press(&mut chrome, view, key);
+                redraw |= press(&mut chrome, view, key, t);
                 continue;
             }
             let (x, y) = (ev.x, ev.y);
@@ -474,15 +719,9 @@ fn main() {
                             chrome.kbd.pressed = Some(key);
                             redraw = true;
                         }
-                    } else if violet::HOME_BOX.contains(x, y) {
-                        home();
-                    } else if BACK_BOX.contains(x, y) {
-                        unsafe { ffi::violet_webview_back(view) };
-                    } else if RELOAD_BOX.contains(x, y) {
-                        unsafe { ffi::violet_webview_reload(view) };
-                    } else if KEYS_BOX.contains(x, y) {
-                        chrome.typing = if chrome.typing == Typing::Page { Typing::Off } else { Typing::Page };
-                        resize(view, &chrome);
+                    } else if let Some(b) = button_at(x, y) {
+                        // Pressed now; it acts when the finger lifts over it.
+                        chrome.pressed = Some(b);
                         redraw = true;
                     } else if ADDRESS_BOX.contains(x, y) {
                         if chrome.typing != Typing::Address {
@@ -500,15 +739,24 @@ fn main() {
                         if chrome.typing == Typing::Address {
                             chrome.typing = Typing::Off;
                             resize(view, &chrome);
-                            redraw = true;
                         }
                         touch = Some((x, y, y, false));
+                        chrome.mark = Some(Mark::down(x, y, t));
+                        redraw = true;
                     }
                 }
                 TOUCH_MOVE => {
+                    // Off the pressed button: it no longer looks pressed (and will not act).
+                    if chrome.pressed.is_some_and(|b| !button_box(b).contains(x, y)) {
+                        chrome.pressed = None;
+                        redraw = true;
+                    }
                     if let Some((sx, sy, last, moved)) = touch.as_mut() {
-                        if (y - *sy).abs() > SLOP || (x - *sx).abs() > SLOP {
+                        if !*moved && ((y - *sy).abs() > SLOP || (x - *sx).abs() > SLOP) {
                             *moved = true;
+                            // A scroll, not a tap: no mark.
+                            chrome.mark = None;
+                            redraw = true;
                         }
                         let dy = y - *last;
                         if *moved && dy != 0 {
@@ -518,14 +766,30 @@ fn main() {
                     }
                 }
                 TOUCH_UP => {
+                    if let Some(b) = chrome.pressed.take() {
+                        redraw = true;
+                        if button_box(b).contains(x, y) {
+                            // No borrow of the page across the call: Ladybird may report from inside it.
+                            let loading = chrome.loading(&page.borrow());
+                            act(&mut chrome, view, loading, b, t);
+                            // Stopped: Ladybird reports no finish for a stopped load,
+                            // so the toolbar stops showing one itself.
+                            if b == Button::Reload && loading {
+                                page.borrow_mut().loading = false;
+                            }
+                        }
+                    }
                     if let Some(key) = chrome.kbd.pressed.take() {
                         redraw = true;
                         if chrome.kbd.key_at(x, y) == Some(key) {
-                            press(&mut chrome, view, key);
+                            press(&mut chrome, view, key, t);
                         }
                     }
                     if let Some((sx, sy, _, moved)) = touch.take() {
                         if !moved {
+                            if let Some(m) = chrome.mark.as_mut() {
+                                m.up(t);
+                            }
                             let vy = sy - TOP_BAR_H;
                             unsafe {
                                 ffi::violet_webview_mouse_move(view, sx, vy);
@@ -540,10 +804,20 @@ fn main() {
         }
 
         let dirty = std::mem::take(&mut page.borrow_mut().dirty);
-        if dirty || redraw {
+        let frame_due = t.saturating_sub(drawn_at) >= FRAME_MS;
+        let page_moves = chrome.page_animating(&page.borrow(), t);
+        if dirty || redraw || (page_moves && frame_due) {
+            // Everything (a new frame, a change, or the page area animating).
             let mut canvas = screen.canvas();
-            chrome.draw(&mut canvas, &page.borrow());
+            chrome.draw(&mut canvas, &page.borrow(), t);
             screen.show_all(&canvas);
+            drawn_at = t;
+        } else if chrome.progress.animating() && frame_due {
+            // Only the bar moves: the toolbar strip alone.
+            let mut canvas = screen.canvas();
+            chrome.draw_toolbar(&mut canvas, &page.borrow(), t);
+            screen.show(&canvas, Rect::new(0, 0, W as i32, TOP_BAR_H));
+            drawn_at = t;
         }
         // Ladybird's work (IPC from the helpers, timers) and its callbacks.
         // Touches arrive on the events thread meanwhile: waiting at most a
@@ -558,13 +832,38 @@ fn resize(view: *mut ffi::VioletWebView, chrome: &Chrome) {
     unsafe { ffi::violet_webview_resize(view, VIEW_W, h) };
 }
 
+/// A toolbar button released over itself.
+fn act(chrome: &mut Chrome, view: *mut ffi::VioletWebView, loading: bool, b: Button, now: u64) {
+    match b {
+        Button::Home => home(),
+        Button::Back => {
+            chrome.progress.requested(now);
+            unsafe { ffi::violet_webview_back(view) };
+        }
+        Button::Reload if loading => {
+            // Stop: the bar completes and goes, whatever Ladybird says next.
+            unsafe { ffi::violet_webview_stop(view) };
+            chrome.progress.finished(now);
+        }
+        Button::Reload => {
+            chrome.progress.requested(now);
+            unsafe { ffi::violet_webview_reload(view) };
+        }
+        Button::Keys => {
+            chrome.typing = if chrome.typing == Typing::Page { Typing::Off } else { Typing::Page };
+            resize(view, chrome);
+        }
+    }
+}
+
 /// Apply a key; true when the chrome needs drawing.
-fn press(chrome: &mut Chrome, view: *mut ffi::VioletWebView, key: Key) -> bool {
+fn press(chrome: &mut Chrome, view: *mut ffi::VioletWebView, key: Key, now: u64) -> bool {
     match chrome.typing {
         Typing::Address => {
             if key == Key::Go {
                 chrome.typing = Typing::Off;
                 if let Some(url) = address_to_url(&chrome.draft) {
+                    chrome.progress.requested(now);
                     load(view, &url);
                 }
                 resize(view, chrome);

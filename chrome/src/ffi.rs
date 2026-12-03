@@ -51,6 +51,8 @@ unsafe extern "C" {
         view: *mut VioletWebView,
         on_notice: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char, usize)>,
     );
+    /// Stop the load in progress (shim: the view's stop_loading).
+    pub fn violet_webview_stop(view: *mut VioletWebView);
 }
 
 /// violet_webview_key_special codes.
