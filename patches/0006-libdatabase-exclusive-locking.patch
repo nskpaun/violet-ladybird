@@ -1,5 +1,5 @@
 diff --git a/Libraries/LibDatabase/Database.cpp b/Libraries/LibDatabase/Database.cpp
-index 2e458bcd..c627655b 100644
+index 2e458bcd..ea449930 100644
 --- a/Libraries/LibDatabase/Database.cpp
 +++ b/Libraries/LibDatabase/Database.cpp
 @@ -14,6 +14,7 @@
@@ -10,7 +10,7 @@ index 2e458bcd..c627655b 100644
  
  namespace Database {
  
-@@ -71,17 +72,44 @@ ErrorOr<NonnullRefPtr<Database>> Database::create_memory_backed(Options options)
+@@ -71,17 +72,50 @@ ErrorOr<NonnullRefPtr<Database>> Database::create_memory_backed(Options options)
  
  ErrorOr<NonnullRefPtr<Database>> Database::create(ByteString const& directory, StringView name, Options options)
  {
@@ -42,7 +42,13 @@ index 2e458bcd..c627655b 100644
 +        auto path = ByteString::formatted("{}{}", database_path.string(), suffix);
 +        (void)::rename(path.characters(), ByteString::formatted("{}.broken", path).characters());
 +    }
-+    return open();
++    database = open();
++    if (!database.is_error())
++        return database;
++    // VioletOS: nor could it be set aside (the volume refuses the file):
++    // the browser still starts, keeping this database in memory until it ends.
++    warnln("LibDatabase: {} cannot be opened afresh either ({}); kept in memory for this session", database_path.string(), database.error());
++    return create_memory_backed(options);
  }
  
  ErrorOr<NonnullRefPtr<Database>> Database::create(sqlite3* sql_database, Options options, Optional<LexicalPath> database_path)
