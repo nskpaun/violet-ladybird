@@ -441,6 +441,45 @@ impl Chrome {
         !(st.frame_w > 0 && st.frame_h > 0 && st.frame.len() >= st.frame_w * st.frame_h)
     }
 
+    fn draw_mark(&self, c: &mut Canvas, now: u64) {
+        let bottom = self.page_bottom();
+        if let Some((r, a)) = self.mark.and_then(|m| m.look(now)) {
+            let m = self.mark.unwrap();
+            let (cx, cy) = (m.x as f32, m.y as f32);
+            let area = Rect::new((cx - r) as i32, (cy - r) as i32, (cx + r) as i32 + 1, (cy + r) as i32 + 1)
+                .intersect(Rect::new(0, TOP_BAR_H, W as i32, bottom));
+            c.set_clip(area);
+            c.round_rect_alpha(Rect::new((cx - r) as i32, (cy - r) as i32, (cx + r) as i32, (cy + r) as i32), r, colors::ACCENT, a);
+            c.reset_clip();
+        }
+    }
+
+    /// Reuse the mapped page only when it exactly matches the current viewport.
+    fn update_mark(&self, c: &mut Canvas, st: &Page, previous: u64, now: u64) -> Option<Rect> {
+        let m = self.mark?;
+        if self.typing != Typing::Off || self.pressed.is_some() || self.kbd.pressed.is_some()
+            || self.progress.animating() || st.loading
+            || st.frame_w != VIEW_W as usize || st.frame_h != VIEW_H as usize
+            || st.frame.len() != st.frame_w * st.frame_h
+            || !(0..W as i32).contains(&m.x) || !(TOP_BAR_H..H as i32).contains(&m.y) {
+            return None;
+        }
+        // A replacement touch always forces a full draw. For a single touch
+        // cover both radii, retaining the previous one for the final erase.
+        let reach = [previous, now].into_iter().filter_map(|t| m.look(t))
+            .map(|(r, _)| r.ceil() as i32).max()?;
+        let rect = Rect::new(m.x - reach, m.y - reach, m.x + reach + 1, m.y + reach + 1)
+            .intersect(Rect::new(0, TOP_BAR_H, W as i32, H as i32));
+        let (left, right) = (rect.x0 as usize, rect.x1 as usize);
+        for y in rect.y0 as usize..rect.y1 as usize {
+            let base = (y - TOP_BAR_H as usize) * st.frame_w;
+            c.px[y * W + left..y * W + right]
+                .copy_from_slice(&st.frame[base + left..base + right]);
+        }
+        self.draw_mark(c, now);
+        Some(rect)
+    }
+
     /// The page (or its placeholder), the touch mark and the keyboard.
     fn draw_page(&self, c: &mut Canvas, st: &Page, now: u64) {
         // The page, top-left aligned under the toolbar.
@@ -468,15 +507,7 @@ impl Chrome {
             face.centered(c, &face.fit(host, W as i32 - 80), 0, W as i32, TOP_BAR_H + 200, rgb(60, 50, 80));
             spinner(c, PLACEHOLDER, now);
         }
-        if let Some((r, a)) = self.mark.and_then(|m| m.look(now)) {
-            let m = self.mark.unwrap();
-            let (cx, cy) = (m.x as f32, m.y as f32);
-            let area = Rect::new((cx - r) as i32, (cy - r) as i32, (cx + r) as i32 + 1, (cy + r) as i32 + 1)
-                .intersect(Rect::new(0, TOP_BAR_H, W as i32, bottom));
-            c.set_clip(area);
-            c.round_rect_alpha(Rect::new((cx - r) as i32, (cy - r) as i32, (cx + r) as i32, (cy + r) as i32), r, colors::ACCENT, a);
-            c.reset_clip();
-        }
+        self.draw_mark(c, now);
         if self.typing != Typing::Off {
             self.kbd.draw(c, &self.fonts);
         }
@@ -489,8 +520,9 @@ impl Chrome {
 
     /// Whether the page area changes over time now: a fading mark, or the
     /// placeholder's spinner.
-    fn page_animating(&self, st: &Page, now: u64) -> bool {
-        self.mark.is_some_and(|m| m.look(now).is_some()) || Self::placeholder(st)
+    fn page_animating(&self, st: &Page, _now: u64) -> bool {
+        // Keep one last tick to restore the pixels under an expired mark.
+        self.mark.is_some() || Self::placeholder(st)
     }
 }
 
@@ -654,6 +686,7 @@ fn main() {
 
     loop {
         let mut redraw = false;
+        let mut mark_down = false;
         let t = now();
         // What Ladybird said since the last pass, for the progress bar.
         {
@@ -736,13 +769,14 @@ fn main() {
                         }
                         redraw = true;
                     } else if y >= TOP_BAR_H && y < chrome.page_bottom() {
+                        redraw |= chrome.mark.is_some() || chrome.typing != Typing::Off;
                         if chrome.typing == Typing::Address {
                             chrome.typing = Typing::Off;
                             resize(view, &chrome);
                         }
                         touch = Some((x, y, y, false));
                         chrome.mark = Some(Mark::down(x, y, t));
-                        redraw = true;
+                        mark_down = true;
                     }
                 }
                 TOUCH_MOVE => {
@@ -804,13 +838,33 @@ fn main() {
         }
 
         let dirty = std::mem::take(&mut page.borrow_mut().dirty);
+        let mark_only = !dirty && !redraw && chrome.mark.is_some();
+        let redraw = redraw || mark_down;
         let frame_due = t.saturating_sub(drawn_at) >= FRAME_MS;
         let page_moves = chrome.page_animating(&page.borrow(), t);
         if dirty || redraw || (page_moves && frame_due) {
-            // Everything (a new frame, a change, or the page area animating).
             let mut canvas = screen.canvas();
-            chrome.draw(&mut canvas, &page.borrow(), t);
-            screen.show_all(&canvas);
+            let placeholder = Chrome::placeholder(&page.borrow());
+            let damage = if mark_only {
+                chrome.update_mark(&mut canvas, &page.borrow(), drawn_at, t)
+            } else {
+                None
+            };
+            if let Some(rect) = damage {
+                screen.show(&canvas, rect);
+            } else if placeholder && !dirty && !redraw && chrome.mark.is_none() {
+                // The static placeholder, header and keyboard are already on the surface.
+                spinner(&mut canvas, PLACEHOLDER, t);
+                progress_bar(&mut canvas, chrome.progress.bar(t));
+                screen.show(&canvas, SPIN_BOX);
+                screen.show(&canvas, BAR);
+            } else {
+                chrome.draw(&mut canvas, &page.borrow(), t);
+                screen.show_all(&canvas);
+            }
+            if chrome.mark.is_some_and(|m| m.look(t).is_none()) {
+                chrome.mark = None;
+            }
             drawn_at = t;
         } else if chrome.progress.animating() && frame_due {
             // Only the bar moves: the toolbar strip alone.
