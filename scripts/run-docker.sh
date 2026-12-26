@@ -24,7 +24,7 @@ DOCKER_ARGS=(
 )
 
 # Pass build-script knobs through to the container.
-for var in STEPS JOBS STRIP JS_JIT; do
+for var in STEPS JOBS STRIP JS_JIT CLEAN_AFTER_BUILD; do
     if [ -n "${!var:-}" ]; then
         DOCKER_ARGS+=(-e "$var=${!var}")
     fi

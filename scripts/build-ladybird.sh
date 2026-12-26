@@ -8,6 +8,7 @@
 # Environment:
 #   STEPS   space-separated subset of "patch vcpkg configure build stage" (default: all of them)
 #   JOBS    parallel build jobs (default: nproc)
+#   CLEAN_AFTER_BUILD=1 removes vcpkg intermediates after each successful port build
 #   STRIP   1 (default) strips the staged ELFs of symbols they do not need; 0 keeps them
 #   JS_JIT  ON builds LibJS's optimizing JIT (VioletOS gives it code memory to an app
 #           whose manifest has `caps: jit`); OFF (default) runs JavaScript interpreted
@@ -100,11 +101,20 @@ fi
 
 # vcpkg installs the manifest's ports during the configure step.
 if want configure; then
+    # Limit nested dependency builds too, while respecting explicit overrides.
+    export VCPKG_MAX_CONCURRENCY="${VCPKG_MAX_CONCURRENCY:-$JOBS}"
+    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$JOBS}"
+    # Clear our cached setting when switching back to a normal build.
+    clean=
+    if [ "${CLEAN_AFTER_BUILD:-0}" = 1 ]; then
+        clean=--clean-after-build
+    fi
     echo "==> Configuring Ladybird (aarch64-alpine-linux-musl, headless, shared libs, JIT $JS_JIT)..."
     cmake -S "$UPSTREAM" -B "$BUILD_DIR" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$VCPKG_DIR/scripts/buildsystems/vcpkg.cmake" \
         -DLADYBIRD_VCPKG_TYPE=release \
+        -DVCPKG_INSTALL_OPTIONS="$clean" \
         -DCMAKE_C_COMPILER=clang \
         -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache \
